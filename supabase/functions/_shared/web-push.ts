@@ -48,6 +48,7 @@ export async function sendPushesForUsers(
   supabase: any,
   userIds: string[],
   payload: PushPayload,
+  retryTransient = false,
 ): Promise<PushResult> {
   const uniqueUserIds = [...new Set(userIds)];
   if (!uniqueUserIds.length) return { sent: 0, failed: 0 };
@@ -60,18 +61,39 @@ export async function sendPushesForUsers(
     .eq("active", true)
     .in("user_id", uniqueUserIds);
   if (error) return { sent: 0, failed: 0, error: error.message };
+  const subscriptions = (data || []) as PushSubscriptionRow[];
+  if (!subscriptions.length) return { sent: 0, failed: 0, skipped: "No active push subscription" };
+
   let sent = 0;
   let failed = 0;
-  for (const subscription of (data || []) as PushSubscriptionRow[]) {
+  const errors = new Set<string>();
+  for (const subscription of subscriptions) {
     try {
-      const response = await sendWebPush(subscription, payload);
-      if (response.ok || response.status === 201 || response.status === 202) sent += 1;
-      else failed += 1;
+      let response = await sendWebPush(subscription, payload);
+      // Retry only a provider's explicit temporary rejection, never an ambiguous network failure.
+      if (retryTransient && [429, 503].includes(response.status)) {
+        const retryAfter = response.headers.get("Retry-After");
+        const delay = retryAfter === null ? 1_000 : /^\d+$/.test(retryAfter)
+          ? Number(retryAfter) * 1_000 : Date.parse(retryAfter) - Date.now();
+        if (Number.isFinite(delay) && delay <= 2_000) {
+          await response.body?.cancel().catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, delay)));
+          response = await sendWebPush(subscription, payload);
+        }
+      }
+      if (response.ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+        errors.add(`Push provider HTTP ${response.status}`);
+      }
+      await response.body?.cancel().catch(() => undefined);
     } catch {
       failed += 1;
+      errors.add("Push request or encryption failed");
     }
   }
-  return { sent, failed };
+  return { sent, failed, ...(errors.size ? { error: [...errors].join(", ") } : {}) };
 }
 
 function bytesToBase64Url(bytes: ArrayBuffer | Uint8Array) {

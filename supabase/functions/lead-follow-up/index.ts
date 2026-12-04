@@ -81,13 +81,13 @@ Deno.serve(async () => {
       title: counts.newCount ? "CasePilot • Lead Reminder" : "CasePilot • Lead Follow Up",
       body: reminderMessage(counts),
       url: counts.newCount ? "/?section=leads&view=new" : "/?section=leads&view=followup",
-    });
+    }, true);
     const successful = result.sent > 0;
     const { error: updateError } = await supabase
       .from("lead_follow_up_deliveries")
       .update({
         sent_at: successful ? new Date().toISOString() : null,
-        last_error: successful ? null : result.error || result.skipped || "No active push subscription",
+        last_error: result.error || result.skipped || null,
       })
       .eq("id", delivery.id);
     if (updateError) failed += 1;
